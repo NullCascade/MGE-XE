@@ -130,8 +130,10 @@
     <ClCompile Include="src\mge\mgedirect3d8.cpp" />
     <ClCompile Include="src\mge\mgedxwrap.cpp" />
     <ClCompile Include="src\mge\morrowindbsa.cpp" />
+    <ClCompile Include="src\mge\msocclient.cpp" />
     <ClCompile Include="src\mge\mwbridge.cpp" />
     <ClCompile Include="src\mge\mwinitpatch.cpp" />
+    <ClCompile Include="src\mge\phasetimers.cpp" />
     <ClCompile Include="src\mge\postshaders.cpp" />
     <ClCompile Include="src\mge\quadtree.cpp" />
     <ClCompile Include="src\mge\renderdepth.cpp" />
@@ -140,7 +142,9 @@
     <ClCompile Include="src\mge\rendershadow.cpp" />
     <ClCompile Include="src\mge\renderwater.cpp" />
     <ClCompile Include="src\mge\specificrender.cpp" />
+    <ClCompile Include="src\mge\staticinstancing.cpp" />
     <ClCompile Include="src\mge\statusoverlay.cpp" />
+    <ClCompile Include="src\mge\terrain_horizon_occluder.cpp" />
     <ClCompile Include="src\mge\userhud.cpp" />
     <ClCompile Include="src\mge\videobackground.cpp" />
     <ClCompile Include="src\mwse\funccamera.cpp" />
@@ -196,12 +200,16 @@
     <ClInclude Include="src\mge\mgeversion.h" />
     <ClInclude Include="src\mge\mmefunctiondefs.h" />
     <ClInclude Include="src\mge\morrowindbsa.h" />
+    <ClInclude Include="src\mge\msocclient.h" />
     <ClInclude Include="src\mge\mwbridge.h" />
     <ClInclude Include="src\mge\mwinitpatch.h" />
+    <ClInclude Include="src\mge\phasetimers.h" />
     <ClInclude Include="src\mge\postshaders.h" />
     <ClInclude Include="src\mge\quadtree.h" />
     <ClInclude Include="src\mge\specificrender.h" />
+    <ClInclude Include="src\mge\staticinstancing.h" />
     <ClInclude Include="src\mge\statusoverlay.h" />
+    <ClInclude Include="src\mge\terrain_horizon_occluder.h" />
     <ClInclude Include="src\mge\userhud.h" />
     <ClInclude Include="src\mge\videobackground.h" />
     <ClInclude Include="src\mwse\funccamera.h" />

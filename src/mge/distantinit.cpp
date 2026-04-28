@@ -7,10 +7,16 @@
 #include "dlformat.h"
 #include "postshaders.h"
 #include "morrowindbsa.h"
+#include "msocclient.h"
 #include "mwbridge.h"
+// Lifecycle entry points for the static-instancing TU.
+// MOREFPS-INSTANCING: drop this include + the initVB/shutdownVB calls below to remove instancing.
+#include "staticinstancing.h"
 #include "mgeversion.h"
 #include "statusoverlay.h"
 #include "ipc/dlshare.h"
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 
@@ -61,6 +67,8 @@ IPC::VecId DistantLand::dynVisFlagsSharedId = IPC::InvalidVector;
 vector<DistantLand::RecordedState> DistantLand::recordMW;
 vector<DistantLand::RecordedState> DistantLand::recordSky;
 vector< std::pair<const RenderMesh*, int> > DistantLand::batchedGrass;
+std::unordered_map<IDirect3DVertexBuffer9*, DistantLand::LandMeshCache> DistantLand::landMeshes;
+std::vector<std::uint8_t> DistantLand::msocOccluded;
 
 IDirect3DTexture9* DistantLand::texWorldColour, *DistantLand::texWorldNormals, *DistantLand::texWorldDetail;
 IDirect3DTexture9* DistantLand::texDepthFrame;
@@ -88,6 +96,7 @@ IDirect3DVertexBuffer9* DistantLand::vbFullFrame;
 IDirect3DVertexBuffer9* DistantLand::vbClipCube;
 
 D3DXMATRIX DistantLand::mwView, DistantLand::mwProj;
+D3DXMATRIX DistantLand::prevViewProj;
 D3DXMATRIX DistantLand::smView[2], DistantLand::smProj[2];
 D3DXMATRIX DistantLand::smViewproj[2];
 D3DXVECTOR4 DistantLand::eyeVec, DistantLand::eyePos;
@@ -163,6 +172,68 @@ struct MeshResources {
 static vector<MeshResources> meshCollectionLand;
 static vector<MeshResources> meshCollectionStatics;
 
+// Capture the full triangle mesh of a distant-land tile so it can be
+// re-used to build a horizon-curtain occluder for the MSOC mask.
+// Subsampling fights MGE-XE's ROAM tessellator (irregular, cache-
+// optimized meshes don't subsample cleanly), so we keep the native
+// geometry; horizon construction reads it back at render time.
+//
+// Called inside the Lock/Unlock window during initLandscape /
+// initLandscapeClient. Caller supplies CPU-side pointers to already-
+// staged vertex and index bytes (we do NOT read from the WRITEONLY
+// lock region — that's pathologically slow on DXVK).
+//
+//   vbBytes    : pointer to `verts` * SIZEOFLANDVERT bytes, each
+//                vertex being POSITION float3 + TEXCOORD short2.
+//   ibBytes    : pointer to `faces` * (large ? 12 : 6) bytes of
+//                triangle indices.
+//   large      : true if indices are uint32, false if uint16.
+//
+// We keep only the float3 position per vertex (UVs discarded) and
+// promote all indices to uint32 so the runtime emit path has a
+// single format to handle.
+static void captureLandMesh(
+    IDirect3DVertexBuffer9* vb,
+    const void* vbBytes, unsigned verts,
+    const void* ibBytes, unsigned faces, bool large)
+{
+    if (!vb || !vbBytes || !ibBytes || verts < 3 || faces == 0) return;
+
+    DistantLand::LandMeshCache entry;
+    entry.positions.resize(verts);
+    entry.indices.resize(static_cast<size_t>(faces) * 3);
+
+    // Extract POSITION float3 from each vertex. Stride is SIZEOFLANDVERT
+    // (16 bytes: 12 position + 4 texcoord); position is at offset 0.
+    const auto* vbytes = static_cast<const char*>(vbBytes);
+    for (unsigned i = 0; i < verts; ++i) {
+        const auto* pos = reinterpret_cast<const float*>(vbytes + i * SIZEOFLANDVERT);
+        entry.positions[i] = D3DXVECTOR3(pos[0], pos[1], pos[2]);
+    }
+
+    // Promote indices to uint32. For the small-tile path (16-bit
+    // indices), widen in-place as we copy.
+    if (large) {
+        std::memcpy(entry.indices.data(), ibBytes,
+                    static_cast<size_t>(faces) * 3 * sizeof(std::uint32_t));
+    } else {
+        const auto* src = static_cast<const std::uint16_t*>(ibBytes);
+        for (size_t i = 0; i < entry.indices.size(); ++i) {
+            entry.indices[i] = src[i];
+        }
+    }
+
+    DistantLand::landMeshes.emplace(vb, std::move(entry));
+
+    // One-time log so we can tell capture is firing at all.
+    static bool loggedOnce = false;
+    if (!loggedOnce) {
+        loggedOnce = true;
+        LOG::logline("-- MSOC capture: first land tile captured (verts=%u tris=%u large=%s)",
+                     verts, faces, large ? "u32" : "u16");
+    }
+}
+
 
 
 
@@ -213,6 +284,7 @@ bool DistantLand::init() {
     LOG::logline(">> Starting Distant Land init");
     vsr.init(device);
     BSA::init();
+    D3DXMatrixIdentity(&prevViewProj);
 
     if (Configuration.UseSharedMemory && !initIpc()) {
         return false;
@@ -253,6 +325,12 @@ bool DistantLand::init() {
     if (!initGrass()) {
         return false;
     }
+
+    // Probe msoc.dll for the CPU occlusion mask. Soft dependency:
+    // returns silently if the plugin isn't installed. Must run after
+    // the rest of distant-land is wired up so the resulting log banner
+    // lands next to other distant-land init lines in mgeXE.log.
+    MSOCClient::init();
 
     MWBridge::get()->patchResolveDuringInit(&resolveDynamicVisGroups);
 
@@ -1132,15 +1210,29 @@ bool DistantLand::initLandscapeClient() {
             ReadFile(file, &faces, 4, &unused, 0);
             bool large = (verts > 0xFFFF || faces > 0xFFFF);
 
+            // Stage both VB and IB bytes into CPU-side buffers so we
+            // can (a) hand them to the land-mesh capture and (b) push
+            // to the GPU via memcpy. Reading WRITEONLY locked memory
+            // goes through uncached slow paths on DXVK — staging
+            // avoids that entirely.
             device->CreateVertexBuffer(verts * SIZEOFLANDVERT, D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, &vb, 0);
-            vb->Lock(0, 0, &lockdata, 0);
-            ReadFile(file, lockdata, verts * SIZEOFLANDVERT, &unused, 0);
-            vb->Unlock();
-
             device->CreateIndexBuffer(faces * (large ? 12 : 6), D3DUSAGE_WRITEONLY, large ? D3DFMT_INDEX32 : D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ib, 0);
-            ib->Lock(0, 0, &lockdata, 0);
-            ReadFile(file, lockdata, faces * (large ? 12 : 6), &unused, 0);
-            ib->Unlock();
+            {
+                std::vector<char> cpuVerts(static_cast<size_t>(verts) * SIZEOFLANDVERT);
+                std::vector<char> cpuIndices(static_cast<size_t>(faces) * (large ? 12 : 6));
+                ReadFile(file, cpuVerts.data(),   (DWORD)cpuVerts.size(),   &unused, 0);
+                ReadFile(file, cpuIndices.data(), (DWORD)cpuIndices.size(), &unused, 0);
+
+                captureLandMesh(vb, cpuVerts.data(), verts, cpuIndices.data(), faces, large);
+
+                vb->Lock(0, 0, &lockdata, 0);
+                std::memcpy(lockdata, cpuVerts.data(), cpuVerts.size());
+                vb->Unlock();
+
+                ib->Lock(0, 0, &lockdata, 0);
+                std::memcpy(lockdata, cpuIndices.data(), cpuIndices.size());
+                ib->Unlock();
+            }
 
             buffers.push_back({ vb, ib });
 
@@ -1233,15 +1325,29 @@ bool DistantLand::initLandscape() {
             IDirect3DIndexBuffer9* ib;
             void* lockdata;
 
+            // Same CPU-staging + full-mesh capture pattern as the IPC
+            // path above. Stage vertex and index bytes into plain
+            // std::vector buffers so we can hand them to the land-mesh
+            // capture and then push to the GPU via memcpy — avoiding
+            // any reads from WRITEONLY-locked driver memory.
             device->CreateVertexBuffer(i.verts * SIZEOFLANDVERT, D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, &vb, 0);
-            vb->Lock(0, 0, &lockdata, 0);
-            ReadFile(file, lockdata, i.verts * SIZEOFLANDVERT, &unused, 0);
-            vb->Unlock();
-
             device->CreateIndexBuffer(i.faces * (large ? 12 : 6), D3DUSAGE_WRITEONLY, large ? D3DFMT_INDEX32 : D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ib, 0);
-            ib->Lock(0, 0, &lockdata, 0);
-            ReadFile(file, lockdata, i.faces * (large ? 12 : 6), &unused, 0);
-            ib->Unlock();
+            {
+                std::vector<char> cpuVerts(static_cast<size_t>(i.verts) * SIZEOFLANDVERT);
+                std::vector<char> cpuIndices(static_cast<size_t>(i.faces) * (large ? 12 : 6));
+                ReadFile(file, cpuVerts.data(),   (DWORD)cpuVerts.size(),   &unused, 0);
+                ReadFile(file, cpuIndices.data(), (DWORD)cpuIndices.size(), &unused, 0);
+
+                captureLandMesh(vb, cpuVerts.data(), i.verts, cpuIndices.data(), i.faces, large);
+
+                vb->Lock(0, 0, &lockdata, 0);
+                std::memcpy(lockdata, cpuVerts.data(), cpuVerts.size());
+                vb->Unlock();
+
+                ib->Lock(0, 0, &lockdata, 0);
+                std::memcpy(lockdata, cpuIndices.data(), cpuIndices.size());
+                ib->Unlock();
+            }
 
             i.vbuffer = vb;
             i.ibuffer = ib;
@@ -1285,6 +1391,15 @@ bool DistantLand::initGrass() {
         return false;
     }
 
+    // Dynamic VB for distant-statics instancing, owned by the
+    // StaticInstancing namespace. Vertex layout is the same as
+    // vbGrassInstances (4x3 transposed transform per instance,
+    // consumed via GrassDecl).
+    // MOREFPS-INSTANCING: drop this initVB call to remove instancing.
+    if (!StaticInstancing::initVB(device)) {
+        return false;
+    }
+
     return true;
 }
 
@@ -1317,6 +1432,14 @@ void DistantLand::release() {
         // A shared texture is used for land, and is released below
     }
     meshCollectionLand.clear();
+
+    // Drop the per-tile mesh cache so its position + index buffers
+    // don't leak across release/init cycles. Map keys are the now-
+    // released VB pointers, so any survivor would also be a dangling-
+    // pointer hazard. Paired with the horizon-curtain workspace
+    // teardown below.
+    landMeshes.clear();
+    shutdownHorizonWorkspace();
 
     if (texWorldColour) {
         texWorldColour->Release();
@@ -1374,6 +1497,9 @@ void DistantLand::release() {
     ibWater = nullptr;
     vbGrassInstances->Release();
     vbGrassInstances = nullptr;
+    // Static instance VB lifecycle owned by the StaticInstancing namespace.
+    // MOREFPS-INSTANCING: drop this shutdownVB call to remove instancing.
+    StaticInstancing::shutdownVB();
     vbFullFrame->Release();
     vbFullFrame = nullptr;
     vbClipCube->Release();

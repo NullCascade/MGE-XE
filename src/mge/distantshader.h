@@ -18,7 +18,11 @@ enum RenderPassID {
     PASS_DEBUGSHADOW,
     PASS_PLAYERWAVE,
     PASS_WAVESTEP,
-    PASS_WORKAROUND
+    PASS_WORKAROUND,
+    // Instanced distant-static color passes. Appended so existing pass
+    // indices remain stable.
+    PASS_RENDERSTATICSEXTERIOR_INST,
+    PASS_RENDERSTATICSINTERIOR_INST
 };
 
 enum RenderShadowMapID {
@@ -33,7 +37,10 @@ enum RenderDepthID {
     PASS_RENDERMWDEPTH,
     PASS_RENDERLANDDEPTH,
     PASS_RENDERSTATICSDEPTH,
-    PASS_RENDERGRASSDEPTHINST
+    PASS_RENDERGRASSDEPTHINST,
+    // Instanced distant-static depth pass. Appended so existing pass
+    // indices remain stable.
+    PASS_RENDERSTATICSDEPTH_INST
 };
 
 static const int SIZEOFSTATICVERT = 20;

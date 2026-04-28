@@ -3,12 +3,16 @@
 #include "distantland.h"
 #include "distantshader.h"
 #include "mwbridge.h"
+#include "phasetimers.h"
 #include "proxydx/d3d8header.h"
+// MOREFPS-INSTANCING: drop this include + the StaticInstancing dispatch in renderDepth to remove instancing.
+#include "staticinstancing.h"
 #include "support/log.h"
 
 
 
 void DistantLand::renderDepth() {
+    MGE_SCOPED_TIMER("renderDepth");
     auto mwBridge = MWBridge::get();
 
     // Switch to render target
@@ -44,15 +48,29 @@ void DistantLand::renderDepth() {
                 effectDepth->EndPass();
             }
 
-            // Distant statics
-            effectDepth->BeginPass(PASS_RENDERSTATICSDEPTH);
-            device->SetVertexDeclaration(StaticDecl);
-            if (Configuration.UseSharedMemory) {
-                visDistantShared.Render(device, effectDepth, effect, &ehTex0, &ehHasAlpha, &ehHasVCol, &ehWorld, SIZEOFSTATICVERT);
+            // Distant statics. Route to the instanced depth pass when
+            // the flag is set; cullDistantStatics (run earlier from the
+            // color path) has already populated batchedStatics, so the
+            // instanced path just has to issue the draws.
+            // MOREFPS-INSTANCING: collapse this branch to the non-instanced arm to remove instancing.
+            if (Configuration.UseStaticInstancing) {
+                effectDepth->BeginPass(PASS_RENDERSTATICSDEPTH_INST);
+                StaticInstancing::renderDepth();
+                effectDepth->EndPass();
             } else {
-                visDistant.Render(device, effectDepth, effect, &ehTex0, &ehHasAlpha, &ehHasVCol, &ehWorld, SIZEOFSTATICVERT);
+                effectDepth->BeginPass(PASS_RENDERSTATICSDEPTH);
+                device->SetVertexDeclaration(StaticDecl);
+                // Same MSOC cull mask as the color path. Both passes
+                // consume the prebuilt msocOccluded so depth and color
+                // are guaranteed to agree on which instances are present.
+                const std::uint8_t* skipMask = msocOccluded.empty() ? nullptr : msocOccluded.data();
+                if (Configuration.UseSharedMemory) {
+                    visDistantShared.Render(device, effectDepth, effect, &ehTex0, &ehHasAlpha, &ehHasVCol, &ehWorld, SIZEOFSTATICVERT, false, skipMask);
+                } else {
+                    visDistant.Render(device, effectDepth, effect, &ehTex0, &ehHasAlpha, &ehHasVCol, &ehWorld, SIZEOFSTATICVERT, false, skipMask);
+                }
+                effectDepth->EndPass();
             }
-            effectDepth->EndPass();
         }
 
         if (Configuration.MGEFlags & USE_GRASS) {
